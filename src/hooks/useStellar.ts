@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
 import {
   isConnected,
-  getAddress,
   signTransaction,
   requestAccess,
 } from '@stellar/freighter-api';
