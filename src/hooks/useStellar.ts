@@ -26,30 +26,28 @@ export const useStellar = () => {
 
   // 1. Cüzdan Bağlantı Fonksiyonu
   const connectWallet = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const connected = await isConnected();
-      if (!connected) {
-        throw new Error("Freighter cüzdanı tarayıcınızda yüklü değil!");
-      }
-
-      // Freighter v6: requestAccess ile izin iste, getAddress ile adresi al
-      await requestAccess();
-      const addressResult = await getAddress();
-      
-      if (addressResult && addressResult.address) {
-        setPublicKey(addressResult.address);
-        await fetchBalance(addressResult.address);
-      } else {
-        throw new Error("Cüzdan adresi alınamadı. Lütfen kilitli olmadığından emin olun.");
-      }
-    } catch (err: any) {
-      setError(err.message || "Cüzdan bağlanırken bir hata oluştu.");
-    } finally {
-      setLoading(false);
+  setLoading(true);
+  setError(null);
+  try {
+    const { isConnected: extensionFound, error: connError } = await isConnected();
+    if (connError || !extensionFound) {
+      throw new Error("Freighter cüzdanı bulunamadı. Eklentiyi yükleyip sayfayı yenileyin.");
     }
-  };
+
+    // requestAccess tek başına izin ister VE adresi döndürür — getAddress'e gerek yok
+    const access = await requestAccess();
+    if (access.error || !access.address) {
+      throw new Error(access.error?.message || "Bağlantı isteği onaylanmadı.");
+    }
+
+    setPublicKey(access.address);
+    await fetchBalance(access.address);
+  } catch (err: any) {
+    setError(err.message || "Cüzdan bağlanırken bir hata oluştu.");
+  } finally {
+    setLoading(false);
+  }
+};
 
   // 2. Cüzdan Bağlantısını Kesme
   const disconnectWallet = () => {
