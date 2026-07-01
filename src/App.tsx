@@ -28,7 +28,8 @@ function App() {
     connectWallet,
     disconnectWallet,
     sendXLM,
-    refreshBalance
+    refreshBalance,
+    minReserveBuffer,
   } = useStellar();
 
   const [recipient, setRecipient] = useState('');
@@ -76,8 +77,12 @@ function App() {
       return;
     }
 
-    if (sendAmount > currentBalance) {
-      setFormError(`Yetersiz bakiye. Maksimum gönderebileceğiniz miktar: ${balance} XLM`);
+    const maxSendable = Math.max(0, currentBalance - minReserveBuffer);
+
+    if (sendAmount > maxSendable) {
+      setFormError(
+        `En fazla ${maxSendable.toFixed(4)} XLM gönderebilirsiniz. Hesabınızda minimum 1 XLM kalmalı.`
+      );
       return;
     }
 
@@ -95,9 +100,8 @@ function App() {
   const setPercentageAmount = (percent: number) => {
     const currentBalance = parseFloat(balance);
     if (!isNaN(currentBalance) && currentBalance > 0) {
-      // Leave a tiny buffer for transaction fees (Stellar fee is extremely low, but safe to keep 0.1 XLM)
-      const buffer = 0.1;
-      const calculated = Math.max(0, (currentBalance * percent) - buffer);
+      const buffer = minReserveBuffer;
+      const calculated = Math.max(0, (currentBalance * percent) - (percent === 1 ? buffer : 0));
       setAmount(calculated.toFixed(4));
     }
   };

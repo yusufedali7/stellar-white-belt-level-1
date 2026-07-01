@@ -10,11 +10,94 @@ import {
   Networks,
   Asset,
   Operation,
+  BASE_FEE,
 } from '@stellar/stellar-sdk';
 
 // Stellar Testnet Horizon Sunucusu
 const HORIZON_SERVER_URL = "https://horizon-testnet.stellar.org";
 const server = new Horizon.Server(HORIZON_SERVER_URL);
+
+const formatXlmAmount = (amount: string) =>
+  Number(amount).toFixed(7).replace(/\.?0+$/, '');
+
+type HorizonErrorResponse = {
+  detail?: string;
+  extras?: {
+    result_codes?: {
+      transaction?: string;
+      operations?: string[];
+    };
+  };
+};
+
+const getHorizonErrorResponse = (err: unknown): HorizonErrorResponse | null => {
+  const errorLike = err as {
+    response?: HorizonErrorResponse | { data?: HorizonErrorResponse; status?: number };
+  };
+
+  if (!errorLike.response) {
+    return null;
+  }
+
+  if ('extras' in errorLike.response || 'detail' in errorLike.response) {
+    return errorLike.response as HorizonErrorResponse;
+  }
+
+  return (errorLike.response as { data?: HorizonErrorResponse }).data ?? null;
+};
+
+const getStellarErrorMessage = (err: unknown): string => {
+  if (!(err instanceof Error)) {
+    return 'Transfer gerçekleştirilirken bir hata oluştu.';
+  }
+
+  const horizonResponse = getHorizonErrorResponse(err);
+  const resultCodes = horizonResponse?.extras?.result_codes;
+  const operationCode = resultCodes?.operations?.[0];
+  const transactionCode = resultCodes?.transaction;
+
+  if (operationCode === 'op_no_destination') {
+    return 'Alıcı hesabı Stellar ağında henüz aktif değil. Alıcı önce Friendbot ile hesabını aktifleştirmeli.';
+  }
+
+  if (
+    operationCode === 'op_underfunded' ||
+    transactionCode === 'tx_insufficient_balance' ||
+    transactionCode === 'tx_failed' && operationCode === 'op_underfunded'
+  ) {
+    return 'Yetersiz bakiye. Hesabınızda minimum 1 XLM kalmalı; tüm bakiyeyi gönderemezsiniz.';
+  }
+
+  if (operationCode === 'op_underfunded_destination') {
+    return 'Alıcı hesabında bu transferi almak için yeterli bakiye yok.';
+  }
+
+  if (horizonResponse?.detail) {
+    return horizonResponse.detail;
+  }
+
+  if (operationCode) {
+    return `İşlem başarısız: ${operationCode}`;
+  }
+
+  if (transactionCode) {
+    return `İşlem başarısız: ${transactionCode}`;
+  }
+
+  if (err.message.includes('status code 400')) {
+    return 'Transfer reddedildi. Çok fazla XLM gönderiyor olabilirsiniz; hesabınızda minimum 1 XLM kalmalı.';
+  }
+
+  return err.message || 'Transfer gerçekleştirilirken bir hata oluştu.';
+};
+
+const MIN_RESERVE_BUFFER = 1.0001;
+
+const getMinimumBalance = async (subentryCount: number) => {
+  const ledger = await server.ledgers().order('desc').limit(1).call();
+  const baseReserve = Number(ledger.records[0].base_reserve_in_stroops) / 10_000_000;
+  return (2 + subentryCount) * baseReserve;
+};
 
 export const useStellar = () => {
   const [publicKey, setPublicKey] = useState<string>("");
@@ -92,52 +175,77 @@ export const useStellar = () => {
     setTxHash(null);
 
     try {
+      const formattedAmount = formatXlmAmount(amount);
+      if (!formattedAmount || Number(formattedAmount) <= 0) {
+        throw new Error('Lütfen geçerli bir gönderim miktarı girin.');
+      }
+
+      // Alıcı hesabın ağda aktif olup olmadığını kontrol et
+      try {
+        await server.loadAccount(recipientAddress);
+      } catch (recipientErr: any) {
+        if (recipientErr?.response?.status === 404) {
+          throw new Error(
+            'Alıcı hesabı Stellar ağında henüz aktif değil. Alıcı önce Friendbot ile hesabını aktifleştirmeli.'
+          );
+        }
+        throw recipientErr;
+      }
+
       // Gönderici hesabın güncel durumunu ağdan yükle
       const sourceAccount = await server.loadAccount(publicKey);
+      const nativeBalance = sourceAccount.balances.find(
+        (b: any) => b.asset_type === 'native'
+      );
+      const currentBalance = Number(nativeBalance?.balance ?? 0);
+      const feeInXlm = Number(BASE_FEE) / 10_000_000;
+      const minimumBalance = await getMinimumBalance(sourceAccount.subentry_count);
+      const maxSendable = Math.max(0, currentBalance - minimumBalance - feeInXlm);
+
+      if (Number(formattedAmount) > maxSendable) {
+        throw new Error(
+          `En fazla ${maxSendable.toFixed(4)} XLM gönderebilirsiniz. Stellar hesaplarında minimum ${minimumBalance.toFixed(1)} XLM kalmak zorundadır.`
+        );
+      }
 
       // 1. İşlemi (Transaction) İnşa Et
       const transaction = new TransactionBuilder(sourceAccount, {
-        fee: "100000", // Base fee (0.01 XLM max limit ayarı)
+        fee: BASE_FEE,
         networkPassphrase: Networks.TESTNET,
       })
         .addOperation(
           Operation.payment({
             destination: recipientAddress,
             asset: Asset.native(),
-            amount: amount,
+            amount: formattedAmount,
           })
         )
-        .setTimeout(30) // 30 saniye zaman aşımı
+        .setTimeout(30)
         .build();
 
-      // 2. XDR formatına çevir ve Freighter ile İmzalat
+      // 2. XDR formatına çevir ve Freighter ile imzalat
       const xdr = transaction.toXDR();
-      const signResult = await signTransaction(xdr, {
+      const { signedTxXdr, error: signError } = await signTransaction(xdr, {
         networkPassphrase: Networks.TESTNET,
+        address: publicKey,
       });
 
-      // Freighter v6: signTransaction doğrudan signed XDR string döner
-      const signedXdr = typeof signResult === 'string' 
-        ? signResult 
-        : (signResult as any).signedTxXdr || (signResult as any);
+      if (signError || !signedTxXdr) {
+        throw new Error(signError?.message || 'İşlem imzalanmadı veya iptal edildi.');
+      }
 
-      // 3. İmzalı işlemi Stellar Testnet Ağına Gönder
+      // 3. İmzalı işlemi Stellar Testnet ağına gönder
       const restoredTransaction = TransactionBuilder.fromXDR(
-        signedXdr,
+        signedTxXdr,
         Networks.TESTNET
       );
       const response = await server.submitTransaction(restoredTransaction);
 
-      if ((response as any).successful) {
-        setTxHash((response as any).hash);
-        // İşlem başarılı olduğu için bakiyeyi hemen güncelle
-        await fetchBalance(publicKey);
-      } else {
-        throw new Error("İşlem ağ tarafından reddedildi.");
-      }
-    } catch (err: any) {
+      setTxHash(response.hash);
+      await fetchBalance(publicKey);
+    } catch (err: unknown) {
       console.error(err);
-      setError(err.message || "Transfer gerçekleştirilirken bir hata oluştu.");
+      setError(getStellarErrorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -160,6 +268,7 @@ export const useStellar = () => {
     connectWallet,
     disconnectWallet,
     sendXLM,
-    refreshBalance: () => fetchBalance(publicKey)
+    refreshBalance: () => fetchBalance(publicKey),
+    minReserveBuffer: MIN_RESERVE_BUFFER,
   };
 };
